@@ -1,6 +1,7 @@
 use dialoguer::{theme::ColorfulTheme, Select};
 use serde::{Deserialize, Serialize};
 use serde_json::{from_reader, to_writer_pretty};
+use std::io::Write;
 use std::{collections::HashMap, env, error::Error, fs, io, path};
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -90,7 +91,18 @@ fn load_history(cursor: &path::PathBuf) -> HashMap<String, HashMap<String, Strin
                 }
             }
             Err(_) => {
-                println!("No saved progress found. Starting new progress");
+                eprintln!(
+                    "Warning: progress cache {:?} is corrupt and could not be read.",
+                    cursor
+                );
+                let backup = cursor.with_extension("corrupt");
+                match fs::rename(cursor, &backup) {
+                    Ok(_) => eprintln!(
+                        "Backed up the corrupt file to {:?}. Starting fresh.",
+                        backup
+                    ),
+                    Err(_) => eprintln!("Could not back up the corrupt file. Starting fresh."),
+                }
                 HashMap::new()
             }
         }
@@ -158,17 +170,101 @@ fn config_dir() -> path::PathBuf {
         panic!("Could not determine exe directory")
     }
 }
+// Atomically replace `path` with `bytes`: write a sibling temp file, fsync it,
+// then rename it over the destination. POSIX rename is atomic, so an interrupted
+// write (Ctrl-C, kill, panic) can never leave the destination truncated — a
+// reader always sees either the complete old file or the complete new one.
+pub fn write_atomic(path: &path::Path, bytes: &[u8]) -> Result<(), Box<dyn Error>> {
+    let tmp = path.with_extension("tmp");
+    let mut file = fs::File::create(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+// Same guarantee for JSON values. Streams into the temp file; if serialization
+// fails partway, the temp file is left partial but the destination is untouched.
+pub fn write_json_atomic<T: Serialize>(path: &path::Path, value: &T) -> Result<(), Box<dyn Error>> {
+    let tmp = path.with_extension("tmp");
+    let file = fs::File::create(&tmp)?;
+    let mut writer = io::BufWriter::new(file);
+    to_writer_pretty(&mut writer, value)?;
+    let file = writer.into_inner().map_err(|e| e.into_error())?;
+    file.sync_all()?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
 pub fn save_progress(config: &Config) -> Result<(), Box<dyn Error>> {
     // Text-file mode: persist only the match history, beside the input file.
     if let Some(cache) = &config.cache_path {
-        to_writer_pretty(&fs::File::create(cache)?, &config.history)?;
+        write_json_atomic(cache, &config.history)?;
         return Ok(());
     }
     let mut cursor: path::PathBuf = config_dir();
     cursor.push("settings.json");
-    to_writer_pretty(&fs::File::create(&cursor)?, &config.settings)?;
+    write_json_atomic(&cursor, &config.settings)?;
     cursor.pop();
     cursor.push("cache.json");
-    to_writer_pretty(&fs::File::create(&cursor)?, &config.history)?;
+    write_json_atomic(&cursor, &config.history)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A value that streams one entry, then errors — reproduces the reported
+    // "truncated, unterminated JSON" symptom in the temp file.
+    struct PartialThenFail;
+    impl Serialize for PartialThenFail {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap;
+            let mut m = s.serialize_map(Some(2))?;
+            m.serialize_entry("written", &true)?;
+            Err(serde::ser::Error::custom("interrupted mid-write"))
+        }
+    }
+
+    fn read_map(path: &path::Path) -> HashMap<String, String> {
+        from_reader(io::BufReader::new(fs::File::open(path).unwrap())).unwrap()
+    }
+
+    #[test]
+    fn atomic_write_round_trips_and_leaves_no_tmp() {
+        let dest = env::temp_dir().join("rr_atomic_ok.json");
+        let _ = fs::remove_file(&dest);
+        let data: HashMap<String, String> = HashMap::from([("x".to_string(), "y".to_string())]);
+        write_json_atomic(&dest, &data).unwrap();
+        assert_eq!(read_map(&dest), data);
+        assert!(
+            !dest.with_extension("tmp").is_file(),
+            "temp file should be renamed away on success"
+        );
+        let _ = fs::remove_file(&dest);
+    }
+
+    #[test]
+    fn atomic_write_preserves_old_file_on_partial_write() {
+        let dest = env::temp_dir().join("rr_atomic_fail.json");
+        let good: HashMap<String, String> = HashMap::from([("k".to_string(), "v".to_string())]);
+        write_json_atomic(&dest, &good).unwrap();
+        // A save interrupted mid-write must NOT clobber the existing good file.
+        assert!(write_json_atomic(&dest, &PartialThenFail).is_err());
+        assert_eq!(read_map(&dest).get("k").map(String::as_str), Some("v"));
+        let _ = fs::remove_file(&dest);
+        let _ = fs::remove_file(dest.with_extension("tmp"));
+    }
+
+    #[test]
+    fn corrupt_cache_is_backed_up_and_starts_fresh() {
+        let cache = env::temp_dir().join("rr_corrupt_cache.json");
+        let backup = cache.with_extension("corrupt");
+        let _ = fs::remove_file(&backup);
+        fs::write(&cache, b"{ \"a\": ").unwrap(); // truncated / unparseable
+        let history = load_history(&cache);
+        assert!(history.is_empty());
+        assert!(backup.is_file(), "corrupt cache should be backed up");
+        assert!(!cache.is_file(), "corrupt cache should be moved aside");
+        let _ = fs::remove_file(&backup);
+    }
 }
