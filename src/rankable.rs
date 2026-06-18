@@ -4,7 +4,10 @@ use dialoguer::{theme::ColorfulTheme, Select};
 use serde::Serialize;
 use serde_json::to_writer_pretty;
 use std::error::Error;
-use std::{collections::HashMap, fs, path};
+use std::{
+    collections::{HashMap, HashSet},
+    fs, path,
+};
 
 use walkdir::{DirEntry, WalkDir};
 
@@ -12,6 +15,10 @@ use walkdir::{DirEntry, WalkDir};
 pub struct Category {
     traits: Vec<Trait>,
     pub dir_path: path::PathBuf,
+    // Text-file mode: traits come from lines, not files, so the loop skips the
+    // rename/JSON menu and output goes through `write_rankings` instead.
+    #[serde(skip)]
+    text_mode: bool,
 }
 #[derive(Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 struct Trait {
@@ -25,9 +32,57 @@ impl Category {
             Ok(t) => Category {
                 traits: t,
                 dir_path: dp,
+                text_mode: false,
             },
             Err(err) => panic!("{}", err),
         }
+    }
+    // Build a category from a line-separated text file: one item per non-empty
+    // line, blanks and duplicates ignored. The item text becomes the title.
+    pub fn from_items_file(path: &path::PathBuf) -> Result<Self, Box<dyn Error>> {
+        let content = fs::read_to_string(path)?;
+        Ok(Category {
+            traits: parse_items(&content, path),
+            dir_path: path.clone(),
+            text_mode: true,
+        })
+    }
+    // Write the ranked items (rarest first) next to the input file, as both a
+    // plain `<stem>.ranked.txt` (one item per line) and a `<stem>.ranked.json`.
+    pub fn write_rankings(&mut self, items_path: &path::PathBuf) -> Result<(), Box<dyn Error>> {
+        #[derive(Serialize)]
+        struct Ranked<'a> {
+            rank: usize,
+            title: &'a str,
+            elo: i64,
+        }
+        self.traits.sort_by(|a, b| b.elo.cmp(&a.elo));
+        let txt_path = setup::sibling(items_path, "ranked.txt");
+        let body: String = self
+            .traits
+            .iter()
+            .map(|t| t.title.clone())
+            .collect::<Vec<String>>()
+            .join("\n");
+        fs::write(&txt_path, format!("{}\n", body))?;
+        let json_path = setup::sibling(items_path, "ranked.json");
+        let ranked: Vec<Ranked> = self
+            .traits
+            .iter()
+            .enumerate()
+            .map(|(i, t)| Ranked {
+                rank: i + 1,
+                title: &t.title,
+                elo: t.elo,
+            })
+            .collect();
+        to_writer_pretty(&fs::File::create(&json_path)?, &ranked)?;
+        println!(
+            "Wrote rankings (rarest first) to:\n  {}\n  {}",
+            txt_path.display(),
+            json_path.display()
+        );
+        Ok(())
     }
     pub fn best_matchup(&self) -> (usize, usize) {
         let mut best: (usize, usize) = (0, 0);
@@ -87,28 +142,36 @@ impl Category {
         Ok(())
     }
     pub fn rank(&mut self, config: &mut setup::Config) {
+        if self.traits.len() < 2 {
+            println!("Need at least 2 items to rank.");
+            return;
+        }
         loop {
             let best: (usize, usize) = self.best_matchup();
             let p: (f64, f64, f64) = self.spread(&best);
 
             let a_wins: bool;
             if p.2 > config.settings.precision {
-                println!("All Traits Have Been Rated. Rename files or make JSON?");
-                match match Select::with_theme(&ColorfulTheme::default())
-                    .item("Rename Files")
-                    .item("Make JSON")
-                    .item("Do Nothing")
-                    .default(2)
-                    .interact()
-                    .expect("Could not read input")
-                {
-                    0 => self.assign_rarities(false),
-                    1 => self.assign_rarities(true),
-                    2 => Ok(()),
-                    _ => panic!("Invalid input"),
-                } {
-                    Ok(_) => println!("Successfully ranked traits"),
-                    Err(e) => panic!("{}", e),
+                if self.text_mode {
+                    println!("All items have been ranked.");
+                } else {
+                    println!("All Traits Have Been Rated. Rename files or make JSON?");
+                    match match Select::with_theme(&ColorfulTheme::default())
+                        .item("Rename Files")
+                        .item("Make JSON")
+                        .item("Do Nothing")
+                        .default(2)
+                        .interact()
+                        .expect("Could not read input")
+                    {
+                        0 => self.assign_rarities(false),
+                        1 => self.assign_rarities(true),
+                        2 => Ok(()),
+                        _ => panic!("Invalid input"),
+                    } {
+                        Ok(_) => println!("Successfully ranked traits"),
+                        Err(e) => panic!("{}", e),
+                    }
                 }
                 break;
             }
@@ -230,6 +293,24 @@ impl Category {
         }
     }
 }
+fn parse_items(content: &str, source: &path::PathBuf) -> Vec<Trait> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut traits: Vec<Trait> = Vec::new();
+    for line in content.lines() {
+        let title = line.trim();
+        if title.is_empty() {
+            continue;
+        }
+        if seen.insert(title.to_string()) {
+            traits.push(Trait {
+                title: title.to_string(),
+                path: source.clone(),
+                elo: 400,
+            });
+        }
+    }
+    traits
+}
 fn get_traits(path: &path::PathBuf) -> Result<Vec<Trait>, Box<dyn Error>> {
     if fs::metadata(path)?.is_dir() {
         let mut t: Vec<Trait> = Vec::new();
@@ -282,4 +363,36 @@ pub fn get_cats_deep(path: &path::PathBuf) -> Result<Vec<Category>, Box<dyn Erro
     }
     let cats: Vec<Category> = dirs.iter().map(|c| Category::new(c.clone())).collect();
     Ok(cats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_items_trims_dedupes_and_skips_blanks() {
+        let src = path::PathBuf::from("items.txt");
+        let items = parse_items("a\n\n  b \nb\na\n", &src);
+        let titles: Vec<&str> = items.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, vec!["a", "b"]);
+        assert!(items.iter().all(|t| t.elo == 400));
+    }
+
+    #[test]
+    fn write_rankings_outputs_rarest_first() {
+        // Higher elo = rarer (after the rating-update fix), so it lands at rank 1.
+        let items_path = std::env::temp_dir().join("rr_test_items.txt");
+        let mut cat = Category {
+            traits: vec![
+                Trait { title: "common".into(), path: items_path.clone(), elo: 300 },
+                Trait { title: "rare".into(), path: items_path.clone(), elo: 500 },
+                Trait { title: "mid".into(), path: items_path.clone(), elo: 400 },
+            ],
+            dir_path: items_path.clone(),
+            text_mode: true,
+        };
+        cat.write_rankings(&items_path).unwrap();
+        let txt = fs::read_to_string(setup::sibling(&items_path, "ranked.txt")).unwrap();
+        assert_eq!(txt, "rare\nmid\ncommon\n");
+    }
 }
