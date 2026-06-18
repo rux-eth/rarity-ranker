@@ -2,7 +2,6 @@ mod rating_algo;
 pub mod setup;
 use dialoguer::{theme::ColorfulTheme, Select};
 use serde::Serialize;
-use serde_json::to_writer_pretty;
 use std::error::Error;
 use std::{
     collections::{HashMap, HashSet},
@@ -64,7 +63,7 @@ impl Category {
             .map(|t| t.title.clone())
             .collect::<Vec<String>>()
             .join("\n");
-        fs::write(&txt_path, format!("{}\n", body))?;
+        setup::write_atomic(&txt_path, format!("{}\n", body).as_bytes())?;
         let json_path = setup::sibling(items_path, "ranked.json");
         let ranked: Vec<Ranked> = self
             .traits
@@ -76,7 +75,7 @@ impl Category {
                 elo: t.elo,
             })
             .collect();
-        to_writer_pretty(&fs::File::create(&json_path)?, &ranked)?;
+        setup::write_json_atomic(&json_path, &ranked)?;
         println!(
             "Wrote rankings (rarest first) to:\n  {}\n  {}",
             txt_path.display(),
@@ -128,7 +127,7 @@ impl Category {
         if make_json {
             let mut cursor: path::PathBuf = (&self.dir_path).to_path_buf();
             cursor.push("rankings.json");
-            to_writer_pretty(&fs::File::create(&cursor)?, &self)?;
+            setup::write_json_atomic(&cursor, &self)?;
         } else {
             for (rank, t) in (&self.traits).iter().enumerate() {
                 let mut cursor = (&self.dir_path).to_path_buf();
